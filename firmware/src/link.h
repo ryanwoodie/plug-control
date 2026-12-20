@@ -48,7 +48,7 @@ struct LinkInfo {
 };
 
 void linkBegin(const std::vector<String> &subscribeTopics);
-void linkPublish(const String &topic, std::vector<uint8_t> &&payload);
+void linkPublish(const String &topic, std::vector<uint8_t> &&payload, bool retained = true);
 bool linkReceive(String &topic, std::vector<uint8_t> &payload);
 LinkInfo linkInfo();
 void linkCount(Usage u);

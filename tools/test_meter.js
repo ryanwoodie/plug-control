@@ -18,3 +18,11 @@ ctx.histAdd({...b, m: [3690, 0, 0, 0, 100, 6, 1, 2, 3, 1, 4, 5]});
 assert.match(render(), /counter drops/);
 assert.match(render(), /2 missing W/);
 assert.doesNotMatch(render(), /-3690/);
+
+// A negative temperature, two small changes and a dropout with a new baseline.
+const tr = Buffer.from([240, 0, 0, 131, 255, 89, 71, 240, 80, 0, 249, 0]).toString('base64');
+const temps = ctx.decodeTemps({a: 100, tr});
+assert.deepEqual(JSON.parse(JSON.stringify(temps)), [
+  { t: 100, c: -12.5 }, { t: 105, c: -12.4 }, { t: 109, c: -12.5 }, { t: 180, c: 24.9 }
+]);
+assert.equal(ctx.decodeTemps({a: 0}).length, 0);

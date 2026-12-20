@@ -18,7 +18,7 @@
 #include "secrets.h"
 #include "shelly.h"
 
-#define FW_VERSION "1.4"
+#define FW_VERSION "1.5"
 
 // on/off (minutes), both set: rotate within the window (see sched.h).
 struct Rule {
@@ -358,7 +358,9 @@ static void handleInbound() {
           markDirty(i);
         }
       } else {
-        handleCommands(i, doc);
+        if (doc["watch"].is<const char *>())
+          histWatch(i, doc["p"] | "", doc["watch"] | "", doc["t"] | 0u, doc["stop"] | false);
+        else handleCommands(i, doc);
       }
       break;
     }

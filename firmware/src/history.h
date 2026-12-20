@@ -17,6 +17,7 @@ void histMeter(int plug, const ShellyStatus &st);
 void histMeterFailure(int plug);
 void probeBegin();
 int16_t probeTemperature(const char *mac);  // tenths C, INT16_MIN when absent
+void histWatch(uint8_t owner, const char *mac, const char *id, uint32_t stamp, bool stop);
 void histLoop();
 // Returns true if the message was for history (handled or rejected).
 bool histInbound(const String &topic, const uint8_t *data, size_t len);

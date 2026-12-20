@@ -21,7 +21,7 @@ void setup() {
 void loop() {
   static unsigned attempts = 0;
   bool online = WiFi.status() == WL_CONNECTED;
-  if (!online && ++attempts % 6 == 0) WiFi.reconnect();
+  if (!online && ++attempts % 12 == 0) WiFi.reconnect();
   sensors.begin();
   DeviceAddress addr;
   if (sensors.getAddress(addr, 0) && sensors.requestTemperaturesByAddress(addr)) {
@@ -34,7 +34,7 @@ void loop() {
         sent = udp.endPacket();
       }
       Serial.printf("GPIO9 %.2f C, Wi-Fi %s, UDP %s\n", c, online ? "connected" : "offline", sent ? "sent" : "idle");
-      delay(9250);
+      delay(4250);
       return;
     }
   }

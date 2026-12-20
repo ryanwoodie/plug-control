@@ -11,6 +11,7 @@
 struct Msg {
   String topic;
   std::vector<uint8_t> data;
+  bool retained;
 };
 
 static TinyGsm modem(SerialAT);
@@ -294,7 +295,7 @@ static void setOnline(bool v) {
 static void onMessage(char *topic, uint8_t *payload, unsigned int len) {
   dbgRecv++;
   Serial.printf("[link] recv %u B on %s\n", len, topic);
-  Msg *m = new Msg{String(topic), std::vector<uint8_t>(payload, payload + len)};
+  Msg *m = new Msg{String(topic), std::vector<uint8_t>(payload, payload + len), false};
   if (xQueueSend(inQ, &m, 0) != pdTRUE) delete m;
 }
 
@@ -516,7 +517,7 @@ static void linkTask(void *) {
     if (millis() - lastTrafficMs >= TCP_KEEPIDLE_MIN * 60000UL) meterAdd(104, &DayUse::ka);
     Msg *m;
     while (xQueueReceive(outQ, &m, 0) == pdTRUE) {
-      mqtt.publish(m->topic.c_str(), m->data.data(), m->data.size(), true);
+      mqtt.publish(m->topic.c_str(), m->data.data(), m->data.size(), m->retained);
       dbgPub++;
       Serial.printf("[link] sent %u B on %s\n", (unsigned)m->data.size(), m->topic.c_str());
       delete m;
@@ -564,8 +565,8 @@ void linkBegin(const std::vector<String> &subscribeTopics) {
   xTaskCreatePinnedToCore(linkTask, "link", 12288, nullptr, tskIDLE_PRIORITY, nullptr, 0);
 }
 
-void linkPublish(const String &topic, std::vector<uint8_t> &&payload) {
-  Msg *m = new Msg{topic, std::move(payload)};
+void linkPublish(const String &topic, std::vector<uint8_t> &&payload, bool retained) {
+  Msg *m = new Msg{topic, std::move(payload), retained};
   if (xQueueSend(outQ, &m, 0) != pdTRUE) delete m;
 }
 

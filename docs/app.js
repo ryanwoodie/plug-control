@@ -62,7 +62,7 @@ async function sessionFromRaw(user, raw) {
   const key = await crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
   const tid = hex(await crypto.subtle.digest('SHA-256', new Uint8Array([...raw, ...enc.encode('topic')]))).slice(0, 20);
   const base = `plugctl/${tid}/`;
-  return { user, raw, key, topics: { c: base + 'c', x: base + 'x', s: base + 's' } };
+  return { user, raw, key, topics: { c: base + 'c', x: base + 'x', s: base + 's', l: base + 'l' } };
 }
 
 async function seal(topic, obj) {
@@ -100,6 +100,8 @@ function connect() {
   client.on('message', async (topic, payload) => {
     let msg;
     try { msg = await open(topic, new Uint8Array(payload)); } catch { return; }
+    if (topic === session.topics.l) return liveFrame(msg);
+    if (topic === session.topics.x && msg.watch) return;
     gotAnything = true;
     if (topic === session.topics.s) onStatus(msg);
     else if (topic === session.topics.c) { if (!config || msg.v >= config.v) config = msg; }
@@ -112,6 +114,7 @@ function connect() {
 
 function onStatus(msg) {
   status = msg;
+  if (!$("history").hidden) renderWatch();
   if (pendingCfg && msg.cv >= pendingCfg) pendingCfg = 0;
   // Keep rotations in the form this controller's firmware runs.
   if (config && !pendingCfg && msg.fw) {

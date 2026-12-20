@@ -20,6 +20,103 @@ const hist = {
 const histBase = () => session.topics.c.slice(0, -1);   // 'plugctl/<tid>/'
 const histTid = () => histBase().split('/')[1];
 
+function decodeTemps(b) {
+  const bytes = Uint8Array.from(atob(b.tr || ''), c => c.charCodeAt(0));
+  const view = new DataView(bytes.buffer), out = [];
+  let t = b.a, c = 0;
+  for (let i = 0; i < bytes.length;) {
+    const v = bytes[i++];
+    if (v === 240) {
+      t = b.a + view.getUint16(i, true);
+      c = view.getInt16(i + 2, true);
+      i += 4;
+    } else {
+      t += v >> 4;
+      c += (v & 15) - 8;
+    }
+    out.push({ t, c: c / 10 });
+  }
+  return out;
+}
+
+function tempsFor(mac, from, to) {
+  return [...hist.batches.values()].filter(b => b.mac === mac && b.a < to && b.b >= from)
+    .flatMap(b => b.temps).filter(p => p.t >= from && p.t < to).sort((a,b) => a.t - b.t);
+}
+
+// Live frames travel separately from retained commands and archived history.
+// The controller enforces the five-minute timeout even if this tab closes.
+let live = null;
+async function requestWatch(w, stop) {
+  if (!client?.connected) return;
+  const topic = session.topics.x;
+  const body = await seal(topic, { watch: w.id, t: nowS(), p: w.mac, stop });
+  client.publish(topic, body, { retain: false, qos: 1 });
+}
+
+function finishWatch(cancel = true) {
+  if (!live?.active) return;
+  live.active = false;
+  clearInterval(live.timer);
+  if (cancel) requestWatch(live, true);
+  renderWatch();
+}
+
+function startWatch() {
+  if (live?.active || !client?.connected || status?.net?.sv || status?.net?.cap) return;
+  live = { active: true, id: hex(crypto.getRandomValues(new Uint8Array(4))), mac: hist.mac,
+    start: nowS(), power: [], temps: [] };
+  live.timer = setInterval(() => {
+    if (nowS() - live.start >= 300) finishWatch(false);
+    else renderWatch();
+  }, 1000);
+  requestWatch(live, false);
+  renderWatch();
+}
+
+function liveFrame(msg) {
+  if (!live?.active || msg.id !== live.id || !Array.isArray(msg.r)) return;
+  for (const [offset, value, on] of msg.r) {
+    const t = msg.t + offset;
+    if (on === undefined) live.temps.push({ t, c: value / 10 });
+    else live.power.push({ t, w: value, on: !!on });
+  }
+  live.received = nowS();
+  renderWatch(true);
+}
+
+function renderWatch(redraw = false) {
+  const box = $('watch');
+  if (!box || !fwAtLeast('1.5') || status?.p?.[hist.mac]?.w === undefined) return;
+  const w = live?.mac === hist.mac ? live : null;
+  const blocked = !client?.connected || status.net?.sv || status.net?.cap;
+  const active = !!w?.active;
+  if (!box.querySelector('button')) {
+    box.innerHTML = '<button data-h="watch"></button> <span class="small muted" id="watchState"></span><p id="watchReadout" class="small"></p><div id="liveChart" class="chart"></div>';
+    redraw = true;
+  }
+  const btn = box.querySelector('button');
+  btn.disabled = !active && !!blocked;
+  btn.textContent = active ? 'Stop live' : 'Watch live · 5 min';
+  $('watchState').textContent = active ? Math.max(0, 300 - nowS() + w.start) + ' s left' :
+    blocked ? 'Requires a connection and available data' : 'About 10 KB per session';
+  const p = w?.power.at(-1), temp = w?.temps.at(-1);
+  const late = active && nowS() - (w.received || w.start) > 22;
+  $('watchReadout').textContent = !w ? 'Compare power and probe temperature every 10 seconds.' :
+    (active ? late ? 'Updates delayed · ' : '' : 'Ended · ') +
+    (!p && !temp ? 'No samples yet' : fmtClock(Math.max(p?.t || 0, temp?.t || 0), true) + ' · ' +
+    (p && p.w >= 0 && (!temp || temp.t - p.t < 8) ? p.w + ' W' : 'No watts') + ' · ' +
+    (temp && (!p || p.t - temp.t < 12) ? temp.c.toFixed(1) + ' °C' : 'No probe'));
+  if (!w || (!p && !temp)) { $('liveChart').innerHTML = ''; return; }
+  if (!redraw) return;
+  const spans = w.power.map((point, i) => ({ ...point, ok: point.w >= 0, t0: point.t,
+    t1: Math.min(w.power[i+1]?.t ?? point.t + 1, point.t + 4) }));
+  const start = Math.min(w.power[0]?.t ?? Infinity, w.temps[0]?.t ?? Infinity);
+  drawChart($('liveChart'), spans, start, Math.max(start + 60, (p?.t || 0) + 1, (temp?.t || 0) + 1), true, w.temps, true);
+}
+window.addEventListener('pagehide', () => finishWatch());
+document.addEventListener('visibilitychange', () => { if (document.hidden) finishWatch(); });
+
 function decodeBatch(b) {
   const bytes = Uint8Array.from(atob(b.e || ''), (c) => c.charCodeAt(0));
   const ev = [];
@@ -35,7 +132,7 @@ function decodeBatch(b) {
     const kind = v & 3;
     ev.push({ t, kind, w: kind === 0 ? varint() : null });
   }
-  return { m: b.m, z: b.z, mac: b.p, seq: b.q, a: b.a, b: b.b, start: { ok: !!b.s[0], on: !!b.s[1], w: b.s[2] }, ev };
+  return { temps: decodeTemps(b), m: b.m, z: b.z, mac: b.p, seq: b.q, a: b.a, b: b.b, start: { ok: !!b.s[0], on: !!b.s[1], w: b.s[2] }, ev };
 }
 
 function histAdd(msg) {
@@ -158,6 +255,8 @@ async function openHistory(mac) {
 }
 
 function closeHistory() {
+  finishWatch();
+  live = null;
   $('history').hidden = true;
   $('plugs').hidden = false;
   $('device').hidden = false;
@@ -239,6 +338,7 @@ function histDraw(loading) {
         <span class="muted small">${loading ? 'Loading…' : 'Filed hourly, so the last hour may not show yet'}</span>
       </div>
       <h2>${esc(name)}</h2>
+      <div id="watch"></div>
       <div class="row hist-nav">
         <button data-h="prevDay" aria-label="Previous day">◀</button>
         <b>${dayLabel}</b>
@@ -257,7 +357,8 @@ function histDraw(loading) {
           <td>${Math.round(c.wh * 3600 / (c.t1 - c.t0))}</td><td>${i ? fmtSecs(c.t0 - st.cyc[i - 1].t1) : '–'}</td></tr>`).join('')}
         </tbody></table></details>` : ''}
     </section>`;
-  if (!empty) drawChart($('histChart'), spans, t0, t1, st.metered);
+  renderWatch(true);
+  if (!empty) drawChart($('histChart'), spans, t0, t1, st.metered, tempsFor(hist.mac, t0, t1));
 }
 
 function niceMax(v) {
@@ -266,17 +367,18 @@ function niceMax(v) {
   return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 2.5 ? 2.5 : m <= 5 ? 5 : 10) * p;
 }
 
-function drawChart(el, spans, t0, t1, metered) {
-  const W = el.clientWidth || 600, H = metered ? 220 : 56, L = metered ? 44 : 4, R = 4, T = 8, B = 22;
+function drawChart(el, spans, t0, t1, metered, temps = [], watching = false) {
+  const hatch = watching ? 'liveHatch' : 'hatch';
+  const W = el.clientWidth || 600, H = metered ? 220 : 56, L = metered ? 44 : 4, R = temps.length ? 46 : 4, T = 10, B = 22;
   const x = (t) => L + (t - t0) / (t1 - t0) * (W - L - R);
   const ymax = niceMax(Math.max(10, ...spans.map((s) => s.w || 0)) * 1.1);
   const y = (w) => T + (1 - w / ymax) * (H - T - B);
   // Time labels at least ~70 px apart, on round clock intervals.
-  const tickS = [60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600].find((s) => (W - L - R) * s / (t1 - t0) >= 70) || 21600;
+  const tickS = [15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600].find((s) => (W - L - R) * s / (t1 - t0) >= 70) || 21600;
   let svg = `<svg width="${W}" height="${H}" role="img" aria-label="Power draw over time">
-    <defs><pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+    <defs><pattern id="${hatch}" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
       <line x1="0" y1="0" x2="0" y2="6" class="hatch"/></pattern></defs>
-    <rect x="${L}" y="${T}" width="${W - L - R}" height="${H - T - B}" fill="url(#hatch)"/>`;
+    <rect x="${L}" y="${T}" width="${W - L - R}" height="${H - T - B}" fill="url(#${hatch})"/>`;
   // Covered time is painted over the hatching; plug-on time gets a wash.
   // Merged first: thousands of thin touching rects would let the hatching
   // show through their anti-aliased edges.
@@ -301,16 +403,33 @@ function drawChart(el, spans, t0, t1, metered) {
     }
     svg += `<path d="${area}" class="area"/><path d="${line}" class="pline"/>`;
   }
+  if (temps.length) {
+    const values = temps.map(p => p.c);
+    const lo = Math.min(...values), hi = Math.max(...values);
+    const center = (lo + hi) / 2, half = Math.max(0.5, (hi - lo) * 0.58);
+    const ty = c => T + (center + half - c) / (2 * half) * (H - T - B);
+    const color = 'var(--danger)';
+    for (const c of [center - half, center, center + half]) {
+      svg += `<text x="${W - R + 4}" y="${ty(c)+4}" font-size="11" fill="${color}">${c.toFixed(1)}°</text>`;
+    }
+    let path = '', prev = null;
+    for (const p of temps) {
+      const move = !prev || p.t - prev.t > 12;
+      path += `${move ? 'M' : 'L'}${x(p.t).toFixed(1)},${ty(p.c).toFixed(1)}${move ? 'h0.1' : ''}`;
+      prev = p;
+    }
+    svg += `<path d="${path}" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`;
+  }
   const firstTick = Math.ceil((t0 - dayStart(t0)) / tickS) * tickS + dayStart(t0);
   for (let t = firstTick; t <= t1; t += tickS) {
     const edge = x(t) < L + 28 || x(t) > W - R - 28;  // a label there would spill out or crowd its neighbour
-    svg += `<line x1="${x(t)}" x2="${x(t)}" y1="${H - B}" y2="${H - B + 4}" class="grid"/>${edge ? '' : `<text x="${x(t)}" y="${H - 6}" class="ax" text-anchor="middle">${fmtClock(t)}</text>`}`;
+    svg += `<line x1="${x(t)}" x2="${x(t)}" y1="${H - B}" y2="${H - B + 4}" class="grid"/>${edge ? '' : `<text x="${x(t)}" y="${H - 6}" class="ax" text-anchor="middle">${fmtClock(t, tickS < 60)}</text>`}`;
   }
-  svg += `<line id="hx" y1="${T}" y2="${H - B}" class="cross" visibility="hidden"/><rect id="hsel" y="${T}" height="${H - T - B}" class="sel" visibility="hidden"/></svg>
-    <div class="tip" id="htip" hidden></div>`;
-  el.innerHTML = svg;
+  svg += `<line data-hx y1="${T}" y2="${H - B}" class="cross" visibility="hidden"/><rect data-hsel y="${T}" height="${H - T - B}" class="sel" visibility="hidden"/></svg>
+    <div class="tip" data-htip hidden></div>`;
+  el.innerHTML = svg + (temps.length ? '<div class="key small"><b style="color:var(--accent)">Power · W</b><b style="color:var(--danger)">Probe · °C</b></div>' : '');
 
-  const svgEl = el.querySelector('svg'), tip = el.querySelector('#htip'), hx = el.querySelector('#hx'), sel = el.querySelector('#hsel');
+  const svgEl = el.querySelector('svg'), tip = el.querySelector('[data-htip]'), hx = el.querySelector('[data-hx]'), sel = el.querySelector('[data-hsel]');
   const tAt = (px) => t0 + (px - L) / (W - L - R) * (t1 - t0);
   let dragFrom = null;
   const px = (e) => e.clientX - svgEl.getBoundingClientRect().left;
@@ -324,6 +443,8 @@ function drawChart(el, spans, t0, t1, metered) {
     v.textContent = !s || !s.ok ? 'No data' : metered ? `${s.w} W` : s.on ? 'On' : 'Off';
     const sub = document.createElement('span');
     sub.textContent = `${fmtClock(t, true)}${s && s.ok && metered ? ` · plug ${s.on ? 'on' : 'off'}` : ''}`;
+    const nearest = temps.reduce((best, sample) => Math.abs(sample.t - t) < Math.abs(best.t - t) ? sample : best, { t: Infinity });
+    if (Math.abs(nearest.t - t) <= 6) v.textContent += ' · ' + nearest.c.toFixed(1) + ' °C';
     tip.append(v, sub);
     tip.style.left = `${Math.min(p + 10, W - 150)}px`;
     if (dragFrom != null) {
@@ -331,7 +452,7 @@ function drawChart(el, spans, t0, t1, metered) {
     }
   });
   svgEl.addEventListener('pointerleave', () => { tip.hidden = true; hx.setAttribute('visibility', 'hidden'); });
-  svgEl.addEventListener('pointerdown', (e) => { if (e.pointerType === 'mouse') dragFrom = Math.max(L, px(e)); });
+  svgEl.addEventListener('pointerdown', (e) => { if (!watching && e.pointerType === 'mouse') dragFrom = Math.max(L, px(e)); });
   svgEl.addEventListener('pointerup', (e) => {
     if (dragFrom == null) return;
     const a = tAt(Math.min(dragFrom, px(e))), b = tAt(Math.max(dragFrom, px(e)));
@@ -349,6 +470,7 @@ document.addEventListener('click', async (e) => {
   if (!b) return;
   if (b.id === 'histBack') return closeHistory();
   const h = b.dataset.h;
+  if (h === 'watch') return live?.active ? finishWatch() : startWatch();
   if (h === 'prevDay' || h === 'nextDay') {
     const d = new Date(hist.day * 1000);
     d.setDate(d.getDate() + (h === 'prevDay' ? -1 : 1));

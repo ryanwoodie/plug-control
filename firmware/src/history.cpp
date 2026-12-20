@@ -9,6 +9,8 @@
 #include "meter.h"
 #include "shelly.h"
 #include "checkpoints.h"
+#include "trace.h"
+static void recordProbe(uint32_t now, int16_t temp);
 #if __has_include("probe_config.h")
 #include "probe_config.h"
 #include "probe.h"
@@ -27,6 +29,7 @@ static void readProbe() {
       r.id == PROBE_ID && r.tenthsC >= -550 && r.tenthsC <= 1250) {
     temperature = r.tenthsC;
     receivedMs = millis();
+    recordProbe(time(nullptr), temperature);
   }
   probe.flush();
 }
@@ -51,6 +54,7 @@ struct Sent {
 static Preferences *prefs;
 static HistLog logs[PLUG_COUNT];
 static Checkpoints checks[PLUG_COUNT];
+static TempTrace traces[PLUG_COUNT];
 static Meter meters[PLUG_COUNT];
 static bool started[PLUG_COUNT];
 static uint32_t seq[OWNER_COUNT], lastReq[OWNER_COUNT];
@@ -60,6 +64,82 @@ static int resendsToday = 0, resendDay = -1;
 
 static bool clockOk() { return time(nullptr) > 1700000000; }
 static String base(uint8_t o) { return "plugctl/" + String(OWNERS[o].tid) + "/"; }
+
+// Short, non-retained viewing sessions, separate from commands and the
+// archived batches. Each owner can watch one of their Shellys at a time.
+struct Watch {
+  int plug = -1;
+  uint32_t since = 0, next = 0, stamp = 0, baseTime = 0;
+  String id;
+  JsonDocument samples;
+
+  void add(int i, uint32_t t, int value, int relay = -1) {
+    if (i != plug || samples.size() >= 20) return;
+    if (!samples.size()) baseTime = t;
+    if (!samples.size()) samples.to<JsonArray>();
+    JsonArray row = samples.as<JsonArray>().add<JsonArray>();
+    row.add(int32_t(t - baseTime));
+    row.add(value);
+    if (relay >= 0) row.add(relay);
+  }
+};
+static Watch watches[OWNER_COUNT];
+
+void histWatch(uint8_t owner, const char *mac, const char *id, uint32_t stamp, bool stop) {
+  Watch &w = watches[owner];
+  if (!clockOk() || strlen(id) != 8 || labs(long(time(nullptr) - stamp)) > 60 || stamp < w.stamp) return;
+  if (stop) {
+    if (w.id == id) w.plug = -1;
+    return;
+  }
+  if (stamp == w.stamp || linkInfo().saving) return;
+  for (int i = 0; i < PLUG_COUNT; i++) {
+    if (PLUGS[i].owner != owner || PLUGS[i].type != 's' || strcmp(PLUGS[i].mac, mac)) continue;
+    w.stamp = stamp;
+    w.plug = i;
+    w.id = id;
+    w.since = millis();
+    w.next = w.since + 4000;
+    w.samples.clear();
+  }
+}
+
+static void streamWatch(uint8_t owner) {
+  Watch &w = watches[owner];
+  if (w.plug < 0) return;
+  LinkInfo li = linkInfo();
+  if (li.saving || li.capped || millis() - w.since >= 300000) {
+    w.plug = -1;
+    w.samples.clear();
+    return;
+  }
+  if (int32_t(millis() - w.next) < 0) return;
+  w.next = millis() + 10000;
+  if (li.online && w.samples.size()) {
+    String json, topic = base(owner) + "l";
+    JsonDocument packet;
+    packet["id"] = w.id;
+    packet["t"] = w.baseTime;
+    packet["r"] = w.samples;
+    serializeJson(packet, json);
+    std::vector<uint8_t> sealed;
+    if (sealMsg(OWNERS[owner].key, topic, json, sealed)) {
+      linkPublish(topic, std::move(sealed), false);
+      linkCount(U_HIST);
+    }
+  }
+  w.samples.clear();
+}
+
+static void recordProbe(uint32_t now, int16_t temp) {
+#ifdef PROBE_PLUG
+  for (int i = 0; i < PLUG_COUNT; i++) {
+    if (strcmp(PLUGS[i].mac, PROBE_PLUG)) continue;
+    watches[PLUGS[i].owner].add(i, now, temp);
+    if (started[i] && logs[i].cur.on) traces[i].add(logs[i].t0, now, temp);
+  }
+#endif
+}
 
 void histBegin(Preferences *p) {
   prefs = p;
@@ -96,6 +176,7 @@ int16_t probeTemperature(const char *mac) {
 void histMeter(int i, const ShellyStatus &st) {
   if (!clockOk() || !started[i]) return;
   uint32_t now = time(nullptr);
+  watches[PLUGS[i].owner].add(i, now, st.watts < 0 ? -1 : lroundf(st.watts), st.on);
   meters[i].sample(now, st.watts, st.wh, st.amps, st.fault);
   int16_t temp = probeTemperature(PLUGS[i].mac);
   checks[i].sample(logs[i].t0, now, st.on, st.wh < 0 ? -1 : meters[i].endWh, temp);
@@ -170,6 +251,13 @@ static void sendBatch(int i, uint32_t now) {
         d["z"] = String((const char *)encoded.data());
       points.clear();
     }
+    auto &trace = traces[i].data;
+    if (!trace.empty()) {
+      std::vector<uint8_t> encoded(4 * ((trace.size() + 2) / 3) + 1, 0);
+      if (!mbedtls_base64_encode(encoded.data(), encoded.size(), &n, trace.data(), trace.size()))
+        d["tr"] = String((const char *)encoded.data());
+      trace.clear();
+    }
     m.next();
   }
   queueSealed(o, d);
@@ -208,13 +296,16 @@ void histLoop() {
 #ifdef PROBE_PLUG
   readProbe();
 #endif
+  for (uint8_t o = 0; o < OWNER_COUNT; ++o) streamWatch(o);
   usageSummary();
   for (int i = 0; i < PLUG_COUNT; i++) {
     if (!started[i]) continue;
     HistLog &l = logs[i];
     uint32_t age = now - l.t0;
     if (age < MIN_BATCH_S) continue;
-    if ((age >= BATCH_S && !l.buf.empty()) || age >= QUIET_BATCH_S || l.buf.size() + checks[i].points.size() * sizeof(Checkpoint) >= BATCH_MAX_BYTES)
+    size_t bytes = l.buf.size() + traces[i].data.size() + checks[i].points.size() * sizeof(Checkpoint);
+    if ((age >= BATCH_S && (!l.buf.empty() || !traces[i].data.empty())) ||
+        age >= QUIET_BATCH_S || bytes >= BATCH_MAX_BYTES)
       sendBatch(i, now);
   }
   // One message per second at most, and only while the link is up, so a long

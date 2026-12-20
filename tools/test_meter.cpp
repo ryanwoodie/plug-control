@@ -1,8 +1,19 @@
 #include "meter.h"
+#include "trace.h"
 #include "checkpoints.h"
 #include <cassert>
 
 int main() {
+  TempTrace trace;
+  trace.add(100, 100, -125);
+  trace.add(100, 105, -124);
+  trace.add(100, 109, -125);
+  trace.add(100, 180, 249);
+  assert((trace.data == std::vector<uint8_t>{240, 0, 0, 131, 255, 89, 71, 240, 80, 0, 249, 0}));
+  trace.data.clear();
+  trace.add(180, 185, 250);
+  assert(trace.data.front() == 240 && trace.data.size() == 5);
+
   Meter m;
   m.sample(10, 0, 3690, 0, false);
   m.sample(12, -1, -1, 0, false);

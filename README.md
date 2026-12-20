@@ -264,7 +264,7 @@ cannot verify heat delivery.
 - The XIAO ESP32-S3 in `sensor/` uses a DS18B20 on D10 (GPIO9). Build with
   `pio run -d sensor` after generating the controller Wi-Fi settings.
   Upload with `pio run -d sensor -t upload --upload-port PORT`. The sensor
-  joins the private AP and sends local UDP readings about every five seconds to
+  joins the private AP and sends local UDP readings about every two seconds to
   the gateway on port 41827. There is no offline storage on the sensor.
 - To pair, create ignored `firmware/include/probe_config.h` before building
   the controller. Define `PROBE_ID` as the sensor's ESP.getEfuseMac()
@@ -288,10 +288,24 @@ History or hiding the tab requests an early end. The controller stops after
 five minutes even if the browser disconnects. Data saver disables this feed.
 Budget roughly 10 KB for five minutes. The stream never changes the relay.
 
-While the relay is on, received probe readings also go into the existing
-history batches, whether or not the live view is open. Field `tr` holds
-base64 temperature deltas (trace.h), usually one byte per reading before
-encoding, about 1 KB/hour plus batch overhead for stable temperatures.
-The power and temperature traces use separate vertical scales and a shared
-time axis. Probe times are controller receipt times. Gaps longer than 12 s
-are left open. The five-minute cumulative meter checkpoints are unchanged.
+## Temperature history (1.6)
+
+The probe sends over local Wi-Fi every two seconds. While the relay is on,
+the controller saves readings at receipt time even while the thermostat
+has stopped drawing. While off it saves one reading every five minutes.
+The existing cumulative meter checkpoints are separate. Watching is optional.
+
+History plots watts and °C with separate scales and a shared time axis.
+Zoom to 15 minutes to see individual cycles. Heat cycles lists the nearest
+temperature within three seconds of each observed transition. Missing
+samples, clipped boundaries and unknown transitions show a dash. Temperature
+is measured at the probe, which may lag the heater's internal thermostat.
+
+The optional tr2 field stores base64 of the delta stream in trace.h.
+An unchanged run of 64 two-second readings fits in one byte. Small changes
+at two-second intervals use about half a byte per reading. Timing variations
+and large changes cost more. A simulated hour of changing readings used
+about 1.2 KB after base64, or 2.4 KB with alternating one- and three-second
+gaps, before message overhead. A steady off day at five-minute intervals
+adds roughly 0.8 KB of trace data. Batches can close early at the size
+limit. The app also reads the earlier 1.5 tr format.

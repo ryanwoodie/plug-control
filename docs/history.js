@@ -20,7 +20,50 @@ const hist = {
 const histBase = () => session.topics.c.slice(0, -1);   // 'plugctl/<tid>/'
 const histTid = () => histBase().split('/')[1];
 
+function nearestTemp(points, time, limit = 3) {
+  let lo = 0, hi = points.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (points[mid].t < time) lo = mid + 1;
+    else hi = mid;
+  }
+  const before = points[lo - 1], after = points[lo];
+  const p = before && (!after || time - before.t <= after.t - time) ? before : after;
+  return p && Math.abs(p.t - time) <= limit ? p.c.toFixed(1) : '–';
+}
+
+function decodeTrace(b) {
+  const bytes = Uint8Array.from(atob(b.tr2), c => c.charCodeAt(0));
+  const view = new DataView(bytes.buffer), out = [];
+  let t = b.a, c = 0;
+  const add = (dt, delta) => {
+    t += dt;
+    c += delta;
+    out.push({ t, c: c / 10 });
+  };
+  for (let i = 0; i < bytes.length;) {
+    const v = bytes[i++];
+    if (v <= 120) {
+      add(2, Math.floor(v / 11) - 5);
+      add(2, v % 11 - 5);
+    } else if (v >= 128 && v <= 191) {
+      for (let n = 0; n < v - 127; n++) add(2, 0);
+    } else if (v >= 192 && v <= 239) {
+      add(((v - 192) >> 4) + 1, (v & 15) - 8);
+    } else if (v === 240) {
+      t = b.a + view.getUint16(i, true);
+      c = view.getInt16(i + 2, true);
+      i += 4;
+      add(0, 0);
+    } else if (v >= 241 && v <= 244) {
+      add(300 + v - 241, view.getInt8(i++));
+    } else throw Error('Invalid probe record');
+  }
+  return out;
+}
+
 function decodeTemps(b) {
+  if (b.tr2) return decodeTrace(b);
   const bytes = Uint8Array.from(atob(b.tr || ''), c => c.charCodeAt(0));
   const view = new DataView(bytes.buffer), out = [];
   let t = b.a, c = 0;
@@ -319,6 +362,14 @@ function histDraw(loading) {
   const t0 = hist.from, t1 = Math.min(hist.from + hist.win, hist.day + 86400);
   const spans = clip(spansFor(hist.mac), t0, t1);
   const st = stats(spans, t0, t1);
+  const temps = tempsFor(hist.mac, t0, t1);
+  const starts = new Set(), stops = new Set();
+  for (const s of spans) {
+    if (s.ok && s.w >= 0 && s.w <= DRAW_W) {
+      starts.add(s.t1);
+      stops.add(s.t0);
+    }
+  }
   const dayLabel = new Date(hist.day * 1000).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
   const zoomed = hist.win < 86400;
   const tile = (label, value, note = '') => `<div class="tile"><span class="tl">${label}</span><span class="tv">${value}</span>${note ? `<span class="tn">${note}</span>` : ''}</div>`;
@@ -352,13 +403,16 @@ function histDraw(loading) {
       <p class="key small muted"><span class="ki"><i class="k-on"></i>Plug on</span><span class="ki"><i class="k-gap"></i>No data</span>${st.metered ? '<span>Drag across the chart or pick a window to zoom</span>' : ''}</p>
       ${meterDetails(hist.mac, t0, t1)}
       ${st.metered && st.cyc.length ? `<details><summary>Heat cycles (${st.cyc.length})</summary>
-        <table class="cyc"><thead><tr><th>Start</th><th>Length</th><th>Avg W</th><th>Off before</th></tr></thead><tbody>
+        ${temps.length ? '<p class="small muted">Nearest probe reading within 3 seconds of each observed power transition.</p>' : ''}
+        <div class="scroll"><table class="cyc"><thead><tr><th>Start</th><th>Length</th><th>Avg W</th>${temps.length ? '<th>Start °C</th><th>Stop °C</th>' : ''}<th>Off before</th></tr></thead><tbody>
         ${st.cyc.map((c, i) => `<tr class="${c.t1 - c.t0 < RAPID_S ? 'rapid' : ''}"><td>${fmtClock(c.t0, true)}</td><td>${fmtSecs(c.t1 - c.t0)}</td>
-          <td>${Math.round(c.wh * 3600 / (c.t1 - c.t0))}</td><td>${i ? fmtSecs(c.t0 - st.cyc[i - 1].t1) : '–'}</td></tr>`).join('')}
-        </tbody></table></details>` : ''}
+          <td>${Math.round(c.wh * 3600 / (c.t1 - c.t0))}</td>
+          ${temps.length ? `<td>${starts.has(c.t0) ? nearestTemp(temps, c.t0) : '–'}</td><td>${stops.has(c.t1) ? nearestTemp(temps, c.t1) : '–'}</td>` : ''}
+          <td>${i ? fmtSecs(c.t0 - st.cyc[i - 1].t1) : '–'}</td></tr>`).join('')}
+        </tbody></table></div></details>` : ''}
     </section>`;
   renderWatch(true);
-  if (!empty) drawChart($('histChart'), spans, t0, t1, st.metered, tempsFor(hist.mac, t0, t1));
+  if (!empty) drawChart($('histChart'), spans, t0, t1, st.metered, temps);
 }
 
 function niceMax(v) {
@@ -443,8 +497,8 @@ function drawChart(el, spans, t0, t1, metered, temps = [], watching = false) {
     v.textContent = !s || !s.ok ? 'No data' : metered ? `${s.w} W` : s.on ? 'On' : 'Off';
     const sub = document.createElement('span');
     sub.textContent = `${fmtClock(t, true)}${s && s.ok && metered ? ` · plug ${s.on ? 'on' : 'off'}` : ''}`;
-    const nearest = temps.reduce((best, sample) => Math.abs(sample.t - t) < Math.abs(best.t - t) ? sample : best, { t: Infinity });
-    if (Math.abs(nearest.t - t) <= 6) v.textContent += ' · ' + nearest.c.toFixed(1) + ' °C';
+    const nearest = nearestTemp(temps, t, 3);
+    if (nearest !== '–') v.textContent += ' · ' + nearest + ' °C';
     tip.append(v, sub);
     tip.style.left = `${Math.min(p + 10, W - 150)}px`;
     if (dragFrom != null) {

@@ -26,3 +26,12 @@ assert.deepEqual(JSON.parse(JSON.stringify(temps)), [
   { t: 100, c: -12.5 }, { t: 105, c: -12.4 }, { t: 109, c: -12.5 }, { t: 180, c: 24.9 }
 ]);
 assert.equal(ctx.decodeTemps({a: 0}).length, 0);
+const tr2 = Buffer.from([240, 0, 0, 131, 255, 70, 129, 201, 241, 248]).toString('base64');
+const trace = ctx.decodeTemps({a: 100, tr2});
+assert.deepEqual(JSON.parse(JSON.stringify(trace)), [
+  {t:100,c:-12.5},{t:102,c:-12.4},{t:104,c:-12.5},{t:106,c:-12.5},
+  {t:108,c:-12.5},{t:109,c:-12.4},{t:409,c:-13.2}
+]);
+assert.equal(ctx.nearestTemp(trace, 110), '-12.4');
+assert.equal(ctx.nearestTemp(trace, 120), '–');
+assert.equal(ctx.nearestTemp([], 120), '–');

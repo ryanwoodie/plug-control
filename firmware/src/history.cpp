@@ -136,7 +136,7 @@ static void recordProbe(uint32_t now, int16_t temp) {
   for (int i = 0; i < PLUG_COUNT; i++) {
     if (strcmp(PLUGS[i].mac, PROBE_PLUG)) continue;
     watches[PLUGS[i].owner].add(i, now, temp);
-    if (started[i] && logs[i].cur.on) traces[i].add(logs[i].t0, now, temp);
+    if (started[i]) traces[i].sample(logs[i].t0, now, temp, logs[i].cur.on);
   }
 #endif
 }
@@ -255,8 +255,8 @@ static void sendBatch(int i, uint32_t now) {
     if (!trace.empty()) {
       std::vector<uint8_t> encoded(4 * ((trace.size() + 2) / 3) + 1, 0);
       if (!mbedtls_base64_encode(encoded.data(), encoded.size(), &n, trace.data(), trace.size()))
-        d["tr"] = String((const char *)encoded.data());
-      trace.clear();
+        d["tr2"] = String((const char *)encoded.data());
+      traces[i].clear();
     }
     m.next();
   }
@@ -289,13 +289,17 @@ static void usageSummary() {
 }
 
 void histLoop() {
+#ifdef PROBE_PLUG
+  static uint32_t lastProbeCheck = 0;
+  if (millis() - lastProbeCheck >= 100 && clockOk()) {
+    lastProbeCheck = millis();
+    readProbe();
+  }
+#endif
   static uint32_t lastMs = 0;
   if (millis() - lastMs < 1000 || !clockOk()) return;
   lastMs = millis();
   uint32_t now = time(nullptr);
-#ifdef PROBE_PLUG
-  readProbe();
-#endif
   for (uint8_t o = 0; o < OWNER_COUNT; ++o) streamWatch(o);
   usageSummary();
   for (int i = 0; i < PLUG_COUNT; i++) {
@@ -304,7 +308,7 @@ void histLoop() {
     uint32_t age = now - l.t0;
     if (age < MIN_BATCH_S) continue;
     size_t bytes = l.buf.size() + traces[i].data.size() + checks[i].points.size() * sizeof(Checkpoint);
-    if ((age >= BATCH_S && (!l.buf.empty() || !traces[i].data.empty())) ||
+    if ((age >= BATCH_S && (!l.buf.empty() || traces[i].fast)) ||
         age >= QUIET_BATCH_S || bytes >= BATCH_MAX_BYTES)
       sendBatch(i, now);
   }

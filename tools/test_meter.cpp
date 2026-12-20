@@ -5,14 +5,26 @@
 
 int main() {
   TempTrace trace;
-  trace.add(100, 100, -125);
-  trace.add(100, 105, -124);
-  trace.add(100, 109, -125);
-  trace.add(100, 180, 249);
-  assert((trace.data == std::vector<uint8_t>{240, 0, 0, 131, 255, 89, 71, 240, 80, 0, 249, 0}));
-  trace.data.clear();
-  trace.add(180, 185, 250);
+  trace.sample(100, 100, -125, true);
+  trace.sample(100, 102, -124, true);
+  trace.sample(100, 104, -125, true);
+  trace.sample(100, 106, -125, true);
+  trace.sample(100, 108, -125, true);
+  trace.sample(100, 109, -124, true);
+  trace.sample(100, 110, -124, false);
+  trace.sample(100, 409, -132, false);
+  assert((trace.data == std::vector<uint8_t>{240, 0, 0, 131, 255, 70, 129, 201, 241, 248}));
+  trace.clear();
+  trace.sample(410, 411, 250, true);
   assert(trace.data.front() == 240 && trace.data.size() == 5);
+  trace.clear();
+  for (int t = 413; t < 543; t += 2) trace.sample(411, t, 250, true);
+  assert(trace.data.size() == 6 && trace.data.back() == 191);
+  trace.sample(411, 543, 250, true);
+  assert(trace.data.back() == 128);
+  trace.clear();
+  trace.sample(544, 545, 250, false);
+  assert(trace.data.empty() && !trace.fast);
 
   Meter m;
   m.sample(10, 0, 3690, 0, false);

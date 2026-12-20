@@ -18,7 +18,7 @@
 #include "secrets.h"
 #include "shelly.h"
 
-#define FW_VERSION "1.5"
+#define FW_VERSION "1.6"
 
 // on/off (minutes), both set: rotate within the window (see sched.h).
 struct Rule {

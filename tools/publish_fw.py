@@ -81,10 +81,11 @@ def main():
             subprocess.run(["pio", "run"], cwd=os.path.join(ROOT, "firmware"), check=True)
         plain = open(BIN, "rb").read()
         nonce = os.urandom(12)
-        os.makedirs(os.path.dirname(out), exist_ok=True)
         for old in glob.glob(os.path.join(ROOT, "docs/fw/plugctl-*.bin")):
             if old != out:
                 subprocess.run(["git", "rm", "-q", old], cwd=ROOT, check=True)
+        # Removing the last old binary with git rm also removes its directory.
+        os.makedirs(os.path.dirname(out), exist_ok=True)
         with open(out, "wb") as f:
             f.write(nonce + AESGCM(key).encrypt(nonce, plain, f"plugctl-fw {v}".encode()))
         subprocess.run(["git", "add", out], cwd=ROOT, check=True)

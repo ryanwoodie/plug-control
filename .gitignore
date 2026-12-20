@@ -2,3 +2,5 @@ firmware/.pio/
 firmware/include/secrets.h
 secrets/
 .DS_Store
+sensor/.pio/
+firmware/include/probe_config.h

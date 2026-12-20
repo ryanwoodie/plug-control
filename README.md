@@ -239,3 +239,40 @@ and the same for `tools/test_sched.cpp` (rotation timing).
 `broker.hivemq.com` is a free public broker. To use a private one, change
 `MQTT_HOST`/`MQTT_PORT` in `firmware/include/board.h` and `BROKER_WS` in
 `docs/app.js`.
+
+## Shelly diagnostics and optional temperature probe (1.4)
+
+History compares the Shelly's cumulative Wh change with the integral of
+the power trace for each complete overlapping batch. A missing watt reading
+holds the previous chart value and increments a diagnostic instead of
+recording a false zero. Counter decreases invalidate the batch delta.
+The counters share the Shelly's metering hardware, so agreement alone
+cannot verify heat delivery.
+
+- The optional batch field `m` contains start and end Wh, their signed
+  offsets in seconds from the batch boundaries, good poll count and maximum
+  gap between good polls in seconds. Six optional counts follow for failed
+  polls, missing watts, missing Wh, counter drops, current ≥0.1 A at ≤3 W
+  and polls with device errors. Wh values are rounded to whole units.
+- Field `z` is base64 of little-endian records (uint16 seconds from batch
+  start, int16 tenths °C or -32768, int32 cumulative Wh or -1). Samples
+  follow successful Shelly polls about every five minutes on and every
+  30 minutes off with a probe. No extra periodic MQTT topic is needed.
+  Twelve samples add 128 base64 characters plus roughly 40 bytes for
+  fields and a normal meter summary. The existing packet size limit
+  can split busy batches earlier.
+- The XIAO ESP32-S3 in `sensor/` uses a DS18B20 on D10 (GPIO9). Build with
+  `pio run -d sensor` after generating the controller Wi-Fi settings.
+  Upload with `pio run -d sensor -t upload --upload-port PORT`. The sensor
+  joins the private AP and sends local UDP readings every ten seconds to
+  the gateway on port 41827. There is no offline storage on the sensor.
+- To pair, create ignored `firmware/include/probe_config.h` before building
+  the controller. Define `PROBE_ID` as the sensor's ESP.getEfuseMac()
+  integer (reverse the six printed MAC bytes, prefix 0x, suffix ULL) and
+  `PROBE_PLUG` as the quoted uppercase plug MAC without separators.
+  The ID filters local readings and does not authenticate them. Temperature
+  is informational only and never controls the relay. Readings expire after
+  30 seconds. Refresh the app to see the latest probe value on the plug card.
+
+Run `node tools/test_meter.js` and
+`c++ -std=c++17 -I firmware/src tools/test_meter.cpp -o /tmp/test_meter && /tmp/test_meter`.

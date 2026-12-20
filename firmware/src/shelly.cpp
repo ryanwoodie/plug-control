@@ -34,10 +34,13 @@ bool shellyGetStatus(const String &ip, ShellyStatus &st) {
   JsonDocument p, r;
   p["id"] = 0;
   if (!shellyRpc(ip, "Switch.GetStatus", p, &r, 1500)) return false;
-  st.on = r["output"] | false;
-  st.watts = r["apower"] | 0.0f;
+  if (!r["output"].is<bool>()) return false;
+  st.on = r["output"].as<bool>();
+  st.watts = r["apower"] | -1.0f;
+  st.amps = r["current"] | -1.0f;
+  st.fault = r["errors"].size() > 0;
   st.volts = r["voltage"] | 0.0f;
-  st.wh = r["aenergy"]["total"] | 0.0f;
+  st.wh = r["aenergy"]["total"] | -1.0f;
   return true;
 }
 

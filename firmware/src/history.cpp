@@ -3,9 +3,36 @@
 #include <mbedtls/base64.h>
 #include <deque>
 #include "crypto.h"
-#include "histlog.h"
 #include "link.h"
 #include "secrets.h"
+#include "histlog.h"
+#include "meter.h"
+#include "shelly.h"
+#include "checkpoints.h"
+#if __has_include("probe_config.h")
+#include "probe_config.h"
+#include "probe.h"
+#include <WiFiUdp.h>
+static WiFiUDP probe;
+static uint32_t receivedMs;
+static int16_t temperature = INT16_MIN;
+
+void probeBegin() { probe.begin(PROBE_PORT); }
+static void readProbe() {
+  int len = probe.parsePacket();
+  if (!len) return;
+  ProbeReading r;
+  if (len == sizeof(r) && probe.remoteIP()[0] == 192 && probe.remoteIP()[1] == 168 &&
+      probe.remoteIP()[2] == 4 && probe.read((uint8_t *)&r, sizeof(r)) == sizeof(r) &&
+      r.id == PROBE_ID && r.tenthsC >= -550 && r.tenthsC <= 1250) {
+    temperature = r.tenthsC;
+    receivedMs = millis();
+  }
+  probe.flush();
+}
+#else
+void probeBegin() {}
+#endif
 
 static const uint32_t BATCH_S = 3600;       // send a batch with changes about hourly
 static const uint32_t QUIET_BATCH_S = 6 * 3600;  // ...and an empty one this often
@@ -23,6 +50,8 @@ struct Sent {
 
 static Preferences *prefs;
 static HistLog logs[PLUG_COUNT];
+static Checkpoints checks[PLUG_COUNT];
+static Meter meters[PLUG_COUNT];
 static bool started[PLUG_COUNT];
 static uint32_t seq[OWNER_COUNT], lastReq[OWNER_COUNT];
 static std::deque<Sent> backlog;
@@ -54,6 +83,26 @@ void histSample(int i, bool ok, bool on, float watts) {
     started[i] = true;
   }
   logs[i].sample(now, ok, on, watts);
+}
+
+int16_t probeTemperature(const char *mac) {
+#ifdef PROBE_PLUG
+  if (millis() - receivedMs > 30000) temperature = INT16_MIN;
+  if (!strcmp(mac, PROBE_PLUG)) return temperature;
+#endif
+  return INT16_MIN;
+}
+
+void histMeter(int i, const ShellyStatus &st) {
+  if (!clockOk() || !started[i]) return;
+  uint32_t now = time(nullptr);
+  meters[i].sample(now, st.watts, st.wh, st.amps, st.fault);
+  int16_t temp = probeTemperature(PLUGS[i].mac);
+  checks[i].sample(logs[i].t0, now, st.on, st.wh < 0 ? -1 : meters[i].endWh, temp);
+}
+
+void histMeterFailure(int i) {
+  if (started[i]) ++meters[i].failures;
 }
 
 static void dropOld() {
@@ -96,6 +145,33 @@ static void sendBatch(int i, uint32_t now) {
   s.add(l.start.on ? 1 : 0);
   s.add(l.start.w);
   d["e"] = (const char *)b64.data();
+  if (PLUGS[i].type == 's') {
+    Meter &m = meters[i];
+    JsonArray a = d["m"].to<JsonArray>();
+    a.add(m.startWh);
+    a.add(m.endWh);
+    a.add(m.first ? (int32_t)(m.first - l.t0) : 0);
+    a.add(m.last ? (int32_t)(m.last - now) : 0);
+    a.add(m.polls);
+    a.add(m.maxGap);
+    if (m.failures || m.noPower || m.noEnergy || m.resets || m.ampsOnly || m.errors) {
+      a.add(m.failures);
+      a.add(m.noPower);
+      a.add(m.noEnergy);
+      a.add(m.resets);
+      a.add(m.ampsOnly);
+      a.add(m.errors);
+    }
+    auto &points = checks[i].points;
+    if (!points.empty()) {
+      size_t bytes = points.size() * sizeof(Checkpoint);
+      std::vector<uint8_t> encoded(4 * ((bytes + 2) / 3) + 1, 0);
+      if (!mbedtls_base64_encode(encoded.data(), encoded.size(), &n, (uint8_t *)points.data(), bytes))
+        d["z"] = String((const char *)encoded.data());
+      points.clear();
+    }
+    m.next();
+  }
   queueSealed(o, d);
   Serial.printf("[hist] %s batch %lu: %u B of changes over %lus\n", PLUGS[i].mac, (unsigned long)seq[o],
                 (unsigned)l.buf.size(), (unsigned long)(now - l.t0));
@@ -129,13 +205,16 @@ void histLoop() {
   if (millis() - lastMs < 1000 || !clockOk()) return;
   lastMs = millis();
   uint32_t now = time(nullptr);
+#ifdef PROBE_PLUG
+  readProbe();
+#endif
   usageSummary();
   for (int i = 0; i < PLUG_COUNT; i++) {
     if (!started[i]) continue;
     HistLog &l = logs[i];
     uint32_t age = now - l.t0;
     if (age < MIN_BATCH_S) continue;
-    if ((age >= BATCH_S && !l.buf.empty()) || age >= QUIET_BATCH_S || l.buf.size() >= BATCH_MAX_BYTES)
+    if ((age >= BATCH_S && !l.buf.empty()) || age >= QUIET_BATCH_S || l.buf.size() + checks[i].points.size() * sizeof(Checkpoint) >= BATCH_MAX_BYTES)
       sendBatch(i, now);
   }
   // One message per second at most, and only while the link is up, so a long

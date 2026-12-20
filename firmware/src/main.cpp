@@ -18,7 +18,7 @@
 #include "secrets.h"
 #include "shelly.h"
 
-#define FW_VERSION "1.3"
+#define FW_VERSION "1.4"
 
 // on/off (minutes), both set: rotate within the window (see sched.h).
 struct Rule {
@@ -40,7 +40,7 @@ struct Plug {
   std::vector<OneOff> ones;
   uint16_t maxOn = DEFAULT_MAX_ON_MIN;  // safety cap for manual "on", minutes
   bool reachable = false, everSeen = false, hardened = false, on = false;
-  float watts = 0, volts = 0, wh = 0;
+  float watts = -1, volts = 0, wh = -1;
   uint8_t misses = 0;
   time_t timerEnd = 0;
   time_t cycleEnd = 0;  // end of the rotation window it is in, 0 = not rotating
@@ -185,6 +185,7 @@ static bool pollKasa(Plug &p, ShellyStatus &st) {
 static void pollPlug(Plug &p) {
   ShellyStatus st;
   if (!(p.kasa() ? pollKasa(p, st) : shellyGetStatus(p.ip, st))) {
+    if (!p.kasa()) histMeterFailure(&p - plugs);
     if (p.reachable && ++p.misses >= 30) {  // ~1 min of silence
       p.reachable = false;
       histSample(&p - plugs, false, false, 0);
@@ -228,6 +229,7 @@ static void pollPlug(Plug &p) {
     else if (p.on) markDirty(p.def->owner, DIRTY_URGENT | DIRTY_FORCE, U_FOLLOW);
   }
   histSample(&p - plugs, true, st.on, p.kasa() ? -1 : st.watts);
+  if (!p.kasa()) histMeter(&p - plugs, st);
 }
 
 // ---- scheduler -------------------------------------------------------------
@@ -388,9 +390,12 @@ static String buildStatus(uint8_t oi) {
     j["ok"] = p.reachable ? 1 : 0;
     j["on"] = p.on ? 1 : 0;
     if (!p.kasa()) {  // Kasa HS103 has no power metering
-      j["w"] = roundf(p.watts * 10) / 10;
+      int16_t temp = probeTemperature(p.def->mac);
+      if (temp != INT16_MIN) j["tc"] = temp;
+      if (p.watts >= 0) j["w"] = roundf(p.watts * 10) / 10;
+      else j["w"] = nullptr;
       j["v"] = roundf(p.volts);
-      j["kwh"] = roundf(p.wh) / 1000.0;
+      if (p.wh >= 0) j["kwh"] = roundf(p.wh) / 1000.0;
     }
     j["te"] = (uint32_t)p.timerEnd;
     j["s"] = String(p.src);
@@ -682,7 +687,7 @@ static void setupWeb() {
     for (int i = 0; i < PLUG_COUNT; i++) {
       Plug &p = plugs[i];
       h += "<div><b>" + p.name + "</b> &middot; " + owners[p.def->owner].def->user + "<br>" +
-           (p.reachable ? (p.on ? "ON " : "OFF ") + (p.kasa() ? String() : String(p.watts, 1) + " W")
+           (p.reachable ? (p.on ? "ON " : "OFF ") + (p.kasa() ? String() : (p.watts < 0 ? String("– W") : String(p.watts, 1) + " W"))
                         : String("unreachable")) +
            "<br><a href='/set?i=" + i + "&on=1'>On</a><a href='/set?i=" + i + "&on=0'>Off</a>" +
            "<a href='/set?i=" + i + "&on=1&m=60'>On 1h</a></div>";
@@ -757,6 +762,7 @@ void setup() {
   WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0));
   WiFi.softAP(AP_SSID, AP_PASS, 6, 0, 8);
   Serial.printf("[wifi] AP %s up\n", AP_SSID);
+  probeBegin();
   setupWeb();
   updateSetup(web, FW_VERSION);
 

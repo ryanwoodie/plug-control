@@ -35,7 +35,7 @@ function decodeBatch(b) {
     const kind = v & 3;
     ev.push({ t, kind, w: kind === 0 ? varint() : null });
   }
-  return { mac: b.p, seq: b.q, a: b.a, b: b.b, start: { ok: !!b.s[0], on: !!b.s[1], w: b.s[2] }, ev };
+  return { m: b.m, z: b.z, mac: b.p, seq: b.q, a: b.a, b: b.b, start: { ok: !!b.s[0], on: !!b.s[1], w: b.s[2] }, ev };
 }
 
 function histAdd(msg) {
@@ -172,6 +172,48 @@ async function histLoadAndDraw() {
   histDraw(false);
 }
 
+// Compare complete meter intervals even when a zoom window cuts through one.
+// Never prorate a counter delta or bridge a missing batch.
+function meterDetails(mac, from, to) {
+  const batches = [...hist.batches.values()].filter(b => b.mac === mac && b.m && b.a < to && b.b > from)
+    .sort((a, b) => a.a - b.a);
+  if (!batches.length) return '';
+  const all = spansFor(mac);
+  const rows = [], points = [];
+  for (const b of batches) {
+    const [start, end, left, right, polls, gap, failed = 0, missingW = 0, missingWh = 0,
+      resets = 0, amps = 0, faults = 0] = b.m;
+    const a = b.a + left, z = b.b + right;
+    const valid = start >= 0 && end >= start && z > a && !resets;
+    const spans = valid ? clip(all, a, z) : [];
+    const st = stats(spans, a, z);
+    const coverage = spans.reduce((sum, s) => sum + (s.ok ? s.t1 - s.t0 : 0), 0);
+    const estimated = valid && coverage === z - a && st.metered && !missingW;
+    const issues = [[failed, 'failed polls'], [missingW, 'missing W'], [missingWh, 'missing Wh'],
+      [resets, 'counter drops'], [amps, 'current ≥0.1 A with ≤3 W'], [faults, 'polls with Shelly errors']]
+      .filter(([n]) => n).map(([n, label]) => n + ' ' + label);
+    const diff = end - start - st.wh;
+    rows.push(`<tr><td>${fmtClock(valid ? a : b.a, true)} – ${fmtClock(valid ? z : b.b, true)}</td>
+      <td>${valid ? end - start : '–'}</td><td>${estimated ? st.wh.toFixed(1) : '–'}</td>
+      <td>${estimated ? diff.toFixed(1) : '–'}</td></tr>
+      <tr><td colspan="4" class="small muted">${start >= 0 ? start : '–'} → ${end >= 0 ? end : '–'} Wh · ${polls} good polls · longest poll gap ${gap}s
+      ${issues.length ? ' · ' + issues.join(' · ') : ''}</td></tr>`);
+    const data = new DataView(Uint8Array.from(atob(b.z || ''), c => c.charCodeAt(0)).buffer);
+    for (let i = 0; i + 8 <= data.byteLength; i += 8) {
+      const t = b.a + data.getUint16(i, true);
+      if (t < from || t >= to) continue;
+      const temp = data.getInt16(i + 2, true), wh = data.getInt32(i + 4, true);
+      points.push(`<tr><td>${fmtClock(t, true)}</td><td>${wh < 0 ? '–' : wh}</td><td>${temp === -32768 ? '–' : (temp / 10).toFixed(1)}</td></tr>`);
+    }
+  }
+  return `<details><summary>Shelly meter and diagnostics</summary>
+    <p class="small muted">Whole batches overlapping this view. Difference is metered Wh minus estimated Wh from the power trace. Missing watts hold the previous value in the trace.</p>
+    <div class="scroll"><table class="cyc"><thead><tr><th>Interval</th><th>Meter Wh</th><th>Est. Wh</th><th>Diff. Wh</th></tr></thead>
+    <tbody>${rows.join('')}</tbody></table></div></details>
+    ${points.length ? `<details><summary>Meter and temperature (${points.length})</summary>
+    <table class="cyc"><thead><tr><th>Time</th><th>Total Wh</th><th>Probe °C</th></tr></thead><tbody>${points.join('')}</tbody></table></details>` : ''}`;
+}
+
 function histDraw(loading) {
   const el = $('history');
   const name = config?.p?.[hist.mac]?.n || status?.p?.[hist.mac]?.n || hist.mac;
@@ -186,7 +228,7 @@ function histDraw(loading) {
     tile('Drawing', fmtSecs(st.drawS), st.onS ? `${Math.round(100 * st.drawS / st.onS)}% of plug-on time` : ''),
     tile('Cycle length', fmtSecs(st.avg), st.shortest != null ? `${fmtSecs(st.shortest)} – ${fmtSecs(st.longest)}` : ''),
     tile('Avg while drawing', st.drawS ? `${Math.round(st.wh * 3600 / st.drawS)} W` : '–'),
-    tile('Energy', `${(st.wh / 1000).toFixed(3)} kWh`),
+    tile('Estimated energy', `${(st.wh / 1000).toFixed(3)} kWh`),
     tile('Plug on', fmtSecs(st.onS)),
   ] : [tile('Plug on', fmtSecs(st.onS)), tile('Times switched on', spans.filter((s, i) => s.on && s.ok && !(spans[i - 1]?.on)).length)];
   const empty = !spans.length;
@@ -208,6 +250,7 @@ function histDraw(loading) {
       ${!st.metered && !empty ? '<p class="muted small">This plug has no power meter, so this shows when it was switched on.</p>' : ''}
       <div class="chart ${loading ? 'dim' : ''}" id="histChart">${empty && !loading ? '<p class="muted">No history for this time. Recording starts once the controller has the history update.</p>' : ''}</div>
       <p class="key small muted"><span class="ki"><i class="k-on"></i>Plug on</span><span class="ki"><i class="k-gap"></i>No data</span>${st.metered ? '<span>Drag across the chart or pick a window to zoom</span>' : ''}</p>
+      ${meterDetails(hist.mac, t0, t1)}
       ${st.metered && st.cyc.length ? `<details><summary>Heat cycles (${st.cyc.length})</summary>
         <table class="cyc"><thead><tr><th>Start</th><th>Length</th><th>Avg W</th><th>Off before</th></tr></thead><tbody>
         ${st.cyc.map((c, i) => `<tr class="${c.t1 - c.t0 < RAPID_S ? 'rapid' : ''}"><td>${fmtClock(c.t0, true)}</td><td>${fmtSecs(c.t1 - c.t0)}</td>

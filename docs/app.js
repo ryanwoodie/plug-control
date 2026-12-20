@@ -422,7 +422,8 @@ function plugCard(mac, s, pc) {
       <span class="dot"></span><span class="big">${stateTxt}</span> ${timer}
     </div>
     ${via}
-    ${s.ok && s.w !== undefined ? `<p class="meter"><span>${(s.w ?? 0).toFixed(1)} W</span><span>${s.v ?? '–'} V</span><span>${(s.kwh ?? 0).toFixed(3)} kWh total</span></p>` : ''}
+    ${s.ok && s.w !== undefined ? `<p class="meter"><span>${s.w == null ? '–' : s.w.toFixed(1)} W</span><span>${s.v ?? '–'} V</span><span>${s.kwh == null ? '–' : s.kwh.toFixed(3)} kWh total</span></p>` : ''}
+    ${s.tc != null ? `<p class="small">Probe at last report · ${(s.tc / 10).toFixed(1)} °C</p>` : ''}
     ${pendTxt}
     <div class="actions">
       <button class="${isOn ? 'sel-on' : ''}" aria-pressed="${isOn}" data-act="on" data-mac="${mac}">On</button>

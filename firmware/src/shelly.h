@@ -5,7 +5,8 @@
 
 struct ShellyStatus {
   bool on;
-  float watts, volts, wh;
+  float watts, volts, wh, amps;
+  bool fault;
 };
 
 bool shellyRpc(const String &ip, const char *method, JsonDocument &params, JsonDocument *result = nullptr,
